@@ -7,6 +7,7 @@ def create_grid():
     net = nw.case14()
     return net
 
+
 if __name__ == "__main__":
     # 1. Create the grid
     my_grid = create_grid()
