@@ -2,91 +2,93 @@ import time
 import json
 import os
 import numpy as np
+import pandas as pd
 import tensorflow as tf
 from tensorflow.keras.models import load_model
-import pandas as pd
-from sklearn.preprocessing import MinMaxScaler
 
-# Load your trained model
-MODEL_PATH = 'models/lstm_load_forecaster.h5'
-print(f"Loading AI Model from {MODEL_PATH}...")
-
-# --- THE FIX ---
-# compile=False is crucial here to avoid the 'mse' deserialization error
+# 1. Load the Trained Brain
+print("Loading AI Model...")
 try:
-    model = load_model(MODEL_PATH, compile=False)
+    # compile=False fixes the 'mse' deserialization error
+    model = load_model('models/lstm_load_forecaster.h5', compile=False)
+    print("✅ Model Loaded Successfully!")
 except Exception as e:
-    print(f"Error loading model: {e}")
+    print(f"❌ Error loading model: {e}")
     exit()
 
-# We need a buffer to store the last 5 steps (because LSTM needs 5 past steps to predict 1 future step)
-history_buffer = [] 
+# Configuration
+HISTORY_BUFFER = []
 SEQ_LENGTH = 5
+TARGET_FILE = 'live_data/sensor_readings.json'
+LOG_FILE = 'results/live_prediction_log.csv'
 
-def predict_live():
-    print("--- 🧠 AI FORECASTER IS LISTENING ---")
-    print("Waiting for live data from simulation...")
+# Ensure results folder exists
+if not os.path.exists('results'):
+    os.makedirs('results')
 
+def start_watching():
+    print(f"--- 🧠 AI FORECASTER IS LISTENING ---")
+    print(f"Logging predictions to: {LOG_FILE}")
+    
     last_step_read = -1
 
     while True:
         try:
-            # 1. Read the Live JSON file (Virtual IoT)
-            file_path = 'live_data/current_status.json'
-            
-            if os.path.exists(file_path):
-                # Try-catch for reading JSON to handle potential write-conflicts
+            if os.path.exists(TARGET_FILE):
                 try:
-                    with open(file_path, 'r') as f:
+                    with open(TARGET_FILE, 'r') as f:
                         data = json.load(f)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, PermissionError):
                     time.sleep(0.1)
                     continue
-                
-                # Only process if it's a NEW step
-                current_step = data['step']
-                if current_step != last_step_read:
-                    
-                    # 2. Extract Data
-                    raw_load = data['total_load_mw']
-                    raw_volt = data['avg_voltage_pu']
-                    
-                    # Add to history
-                    # Simple normalization based on your simulation range (approx)
-                    norm_load = raw_load / 300.0  # Approx max load
-                    norm_volt = raw_volt / 1.1    # Approx max voltage
-                    
-                    history_buffer.append([norm_load, norm_volt])
-                    
-                    # Keep only the last 5 steps
-                    if len(history_buffer) > SEQ_LENGTH:
-                        history_buffer.pop(0)
 
-                    # 3. Predict (Only if we have enough history)
-                    if len(history_buffer) == SEQ_LENGTH:
-                        # Reshape for the model
-                        input_seq = np.array([x[0] for x in history_buffer]).reshape(1, SEQ_LENGTH, 1)
+                current_step = data.get('step')
+                
+                if current_step is not None and current_step != last_step_read:
+                    # 1. Normalize Data (Ensure these match your training scale!)
+                    raw_load = data.get('load_mw')
+                    raw_volt = data.get('voltage_pu')
+                    
+                    norm_load = raw_load / 300.0  # Check: Was your training max 300?
+                    norm_volt = raw_volt / 1.1
+                    
+                    HISTORY_BUFFER.append([norm_load, norm_volt])
+                    if len(HISTORY_BUFFER) > SEQ_LENGTH:
+                        HISTORY_BUFFER.pop(0)
+
+                    # 2. Predict
+                    if len(HISTORY_BUFFER) == SEQ_LENGTH:
+                        input_data = np.array(HISTORY_BUFFER).reshape(1, SEQ_LENGTH, 2)
+                        prediction = model.predict(input_data, verbose=0)
+                        predicted_load_mw = float(prediction[0][0] * 300.0)
                         
-                        prediction = model.predict(input_seq, verbose=0)
-                        predicted_load_norm = prediction[0][0]
-                        predicted_load_mw = predicted_load_norm * 300.0
+                        print(f"Step {current_step}: Actual={raw_load} MW | AI Predicts={predicted_load_mw:.2f} MW")
                         
-                        print(f"Step {current_step}: Current Load={raw_load} MW | 🔮 Predicted Next={predicted_load_mw:.2f} MW")
-                        
-                        # (Optional) Save prediction
-                        pred_data = {"step": current_step, "predicted_load": predicted_load_mw}
-                        if not os.path.exists('live_data'):
-                            os.makedirs('live_data')
+                        # 3. Save for Dashboard
+                        pred_data = {"step": current_step, "predicted_load_mw": predicted_load_mw}
                         with open('live_data/prediction.json', 'w') as pf:
                             json.dump(pred_data, pf)
 
+                        # 4. Save to permanent CSV Log (For your Final Report)
+                        log_df = pd.DataFrame([{
+                            "step": current_step,
+                            "timestamp": data.get('timestamp'),
+                            "actual_load": raw_load,
+                            "predicted_load": round(predicted_load_mw, 2),
+                            "error": round(abs(raw_load - predicted_load_mw), 2)
+                        }])
+                        
+                        # Append to CSV: If file exists, don't write header
+                        header = not os.path.exists(LOG_FILE)
+                        log_df.to_csv(LOG_FILE, mode='a', index=False, header=header)
+
                     last_step_read = current_step
             
-            time.sleep(0.5) # Check twice a second
+            time.sleep(0.5)
 
         except Exception as e:
-            print(f"Error in prediction loop: {e}")
+            print(f"Error loop: {e}")
             time.sleep(1)
 
 if __name__ == "__main__":
-    predict_live()
+    start_watching()
