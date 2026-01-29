@@ -10,7 +10,14 @@ from sklearn.preprocessing import MinMaxScaler
 # Load your trained model
 MODEL_PATH = 'models/lstm_load_forecaster.h5'
 print(f"Loading AI Model from {MODEL_PATH}...")
-model = load_model(MODEL_PATH)
+
+# --- THE FIX ---
+# compile=False is crucial here to avoid the 'mse' deserialization error
+try:
+    model = load_model(MODEL_PATH, compile=False)
+except Exception as e:
+    print(f"Error loading model: {e}")
+    exit()
 
 # We need a buffer to store the last 5 steps (because LSTM needs 5 past steps to predict 1 future step)
 history_buffer = [] 
@@ -28,17 +35,19 @@ def predict_live():
             file_path = 'live_data/current_status.json'
             
             if os.path.exists(file_path):
-                with open(file_path, 'r') as f:
-                    data = json.load(f)
+                # Try-catch for reading JSON to handle potential write-conflicts
+                try:
+                    with open(file_path, 'r') as f:
+                        data = json.load(f)
+                except json.JSONDecodeError:
+                    time.sleep(0.1)
+                    continue
                 
                 # Only process if it's a NEW step
                 current_step = data['step']
                 if current_step != last_step_read:
                     
                     # 2. Extract Data
-                    # AI needs [Load, Voltage]. We normalize it roughly (dividing by typical max values)
-                    # Note: In a real app, you'd use the exact same Scaler from training.
-                    # For this week, we'll do a simple quick-scale for demonstration.
                     raw_load = data['total_load_mw']
                     raw_volt = data['avg_voltage_pu']
                     
@@ -55,12 +64,7 @@ def predict_live():
 
                     # 3. Predict (Only if we have enough history)
                     if len(history_buffer) == SEQ_LENGTH:
-                        # Prepare input for LSTM: [1, 5, 2] -> [Samples, TimeSteps, Features]
-                        # Note: Your model expects just 1 feature (Load) or 2? 
-                        # Check your train_lstm.py. If you trained on JUST load, change the line below to just use load.
-                        # Assuming trained on Load only for simplicity based on previous chats:
-                        
-                        # Reshape for the model (assuming model trained on 1 feature: Load)
+                        # Reshape for the model
                         input_seq = np.array([x[0] for x in history_buffer]).reshape(1, SEQ_LENGTH, 1)
                         
                         prediction = model.predict(input_seq, verbose=0)
@@ -69,8 +73,10 @@ def predict_live():
                         
                         print(f"Step {current_step}: Current Load={raw_load} MW | 🔮 Predicted Next={predicted_load_mw:.2f} MW")
                         
-                        # (Optional) Save prediction to a file for the Dashboard to read later
+                        # (Optional) Save prediction
                         pred_data = {"step": current_step, "predicted_load": predicted_load_mw}
+                        if not os.path.exists('live_data'):
+                            os.makedirs('live_data')
                         with open('live_data/prediction.json', 'w') as pf:
                             json.dump(pred_data, pf)
 
@@ -79,7 +85,7 @@ def predict_live():
             time.sleep(0.5) # Check twice a second
 
         except Exception as e:
-            print(f"Error: {e}")
+            print(f"Error in prediction loop: {e}")
             time.sleep(1)
 
 if __name__ == "__main__":
