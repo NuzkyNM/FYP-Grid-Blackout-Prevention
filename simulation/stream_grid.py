@@ -1,91 +1,87 @@
-
 import time
 import json
 import os
 import numpy as np
 import pandapower as pp
-import grid_env  # Imports your Week 3 logic
+import grid_env  # Your Phase 1 grid setup
 
-def run_stream(interval=2):
-    print(f"--- 📡 STARTING VIRTUAL IOT STREAM (Updates every {interval}s) ---")
-    print("Press Ctrl+C to stop the stream.\n")
+print("🚀 Starting Endless Live Grid Simulation...")
 
-    net = grid_env.create_grid()
-    step = 0
+# 1. Setup Data Folders
+os.makedirs('data/live_data', exist_ok=True)
+json_path = 'data/live_data/sensor_readings.json'
+
+# 2. Initialize Grid
+net = grid_env.create_grid()
+base_load = net.load['p_mw'].copy()  # Remember the normal healthy loads
+step = 0
+
+while True:
+    step += 1
+    cycle_step = step % 60  # This makes the behavior loop every 60 steps!
+
+    # ==========================================
+    # 🌟 THE ENDLESS STORYLINE (Loops every 60 steps)
+    # ==========================================
     
-    # Fault state tracking
-    fault_active_counter = 0 
-    FAULT_DURATION = 5  # Fault lasts for 5 steps (10 seconds)
+    if cycle_step < 20:
+        # PHASE 1: Normal Operation (Wavy, realistic data)
+        net.line['in_service'] = True
+        # Fluctuate load randomly by +/- 5%
+        net.load['p_mw'] = base_load * np.random.uniform(0.95, 1.05)
+        status = "Stable"
+        
+    elif cycle_step < 30:
+        # PHASE 2: Danger Zone (Load starts spiking up)
+        net.load['p_mw'] = base_load * np.random.uniform(1.2, 1.8)
+        status = "Warning: High Demand"
+        
+    elif cycle_step < 40:
+        # PHASE 3: Massive Fault! (Lines break, Load goes extreme)
+        net.line.loc[1, 'in_service'] = False  # Break Line 1
+        net.line.loc[2, 'in_service'] = False  # Break Line 2
+        net.load['p_mw'] = base_load * 3.5     # 350% Load Spike to force a crash!
+        status = "CRITICAL FAULT"
+        
+    else:
+        # PHASE 4: Healing & Recovery
+        net.line['in_service'] = True          # Repair lines
+        net.load['p_mw'] = base_load * 0.5     # Slowly bring power back online (50%)
+        status = "Recovering"
 
-    if not os.path.exists('live_data'):
-        os.makedirs('live_data')
-
+    # ==========================================
+    # ⚡ RUN PHYSICS & EXPORT DATA
+    # ==========================================
     try:
-        while True:
-            # --- A. Load Profile ---
-            load_factor = grid_env.get_load_profile(step)
-            net.load['p_mw'] = net.load['p_mw'] * load_factor
-
-            # --- B. Smart Fault Injection ---
-            # If fault is already active, count down
-            if fault_active_counter > 0:
-                fault_active_counter -= 1
-                net.line.loc[1, 'in_service'] = False # Keep line broken
-                is_fault = 1
-                print(f"⚠️  Fault Active! Remaining steps: {fault_active_counter}")
-                
-            # If no fault, small chance to start one
-            elif step > 10 and np.random.rand() < 0.05:
-                fault_active_counter = FAULT_DURATION
-                net.line.loc[1, 'in_service'] = False
-                is_fault = 1
-                print(f"💥 FAULT INJECTED at Step {step}!")
+        pp.runpp(net)
+        total_load = net.res_load.p_mw.sum()
+        avg_voltage = net.res_bus.vm_pu.mean()
+        
+        # Override status if voltage drops dangerously low
+        if avg_voltage < 0.95:
+            status = "Unstable (Low Voltage)"
             
-            # Normal operation
-            else:
-                net.line.loc[1, 'in_service'] = True
-                is_fault = 0
+    except pp.LoadflowNotConverged:
+        # Total Blackout! Physics Engine Crashed
+        total_load = 0.0
+        avg_voltage = 0.0
+        status = "BLACKOUT"
 
-            # --- C. Physics Calculation ---
-            try:
-                pp.runpp(net)
-                avg_voltage = net.res_bus.vm_pu.mean()
-                total_load = net.res_load.p_mw.sum()
-                status = "Stable"
-                if avg_voltage < 0.90:
-                    status = "Unstable"
-            except pp.LoadflowNotConverged:
-                status = "Blackout"
-                avg_voltage = 0.0
-                total_load = 0.0
+    # Create the data packet
+    data_packet = {
+        "step": step,
+        "timestamp": time.strftime("%H:%M:%S"),
+        "total_load_mw": round(float(total_load), 2),
+        "avg_voltage_pu": round(float(avg_voltage), 4),
+        "status": status,
+        "lines_inactive": net.line[~net.line['in_service']].index.tolist()
+    }
 
-            # --- D. Atomic Broadcast (Safe Write) ---
-            data_packet = {
-                "step": step,
-                "timestamp": time.strftime("%H:%M:%S"),
-                "load_mw": round(total_load, 2),
-                "voltage_pu": round(avg_voltage, 4),
-                "status": status,
-                "fault": is_fault
-            }
+    # Write to JSON for the Dashboard & AI to read
+    with open(json_path, 'w') as f:
+        json.dump(data_packet, f)
 
-            # Write to temp file first, then rename (Atomic operation)
-            temp_file = 'live_data/sensor_readings.tmp'
-            final_file = 'live_data/sensor_readings.json'
-            
-            with open(temp_file, 'w') as f:
-                json.dump(data_packet, f)
-            
-            # This instant rename prevents "half-written" file errors in the AI reader
-            os.replace(temp_file, final_file)
-
-            print(f"Step {step} | Time: {data_packet['timestamp']} | Load: {data_packet['load_mw']} MW | Volt: {data_packet['voltage_pu']} | {status}")
-
-            step += 1
-            time.sleep(interval)
-
-    except KeyboardInterrupt:
-        print("\n🛑 Stream stopped by user.")
-
-if __name__ == "__main__":
-    run_stream()
+    # Print to terminal so you can see it working
+    print(f"Step {step:03d} | Load: {total_load:05.1f} MW | Volt: {avg_voltage:.4f} p.u. | {status}")
+    
+    time.sleep(2) # Wait 2 seconds before the next step
