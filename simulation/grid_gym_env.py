@@ -2,103 +2,84 @@ import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 import pandapower as pp
-import grid_env  # Imports your existing Phase 1 physics
+import pandapower.networks as pn
 
 class GridBlackoutEnv(gym.Env):
-    """
-    Custom Environment following the Gymnasium interface.
-    The RL agent learns to shed load to keep the grid voltage stable.
-    """
-    metadata = {'render.modes': ['human']}
-
     def __init__(self):
         super(GridBlackoutEnv, self).__init__()
-        
-        # 1. Setup the Grid using Phase 1 code
-        self.net = grid_env.create_grid()
-        self.num_buses = len(self.net.bus)
-        self.current_step = 0
-        
-        # 2. Define Action Space
-        # 0 = Do Nothing
-        # 1 to N = Shed 20% load at a specific load bus
-        self.load_indices = self.net.load.bus.values
-        self.action_space = spaces.Discrete(len(self.load_indices) + 1)
-
-        # 3. Define Observation Space (Voltages)
-        self.observation_space = spaces.Box(
-            low=0.0, high=2.0, shape=(self.num_buses,), dtype=np.float32
-        )
+        self.observation_space = spaces.Box(low=0.0, high=2.0, shape=(14,), dtype=np.float32)
+        self.action_space = spaces.Discrete(4)
+        self.max_steps = 24
+        # We don't need to manually define the RNG here anymore.
+        # Gymnasium handles it automatically behind the scenes!
 
     def reset(self, seed=None, options=None):
-        """Resets the grid to a fresh state."""
+        # This single line handles all the seeding correctly for the modern Gymnasium API
         super().reset(seed=seed)
-        self.net = grid_env.create_grid()
-        self.current_step = 0
+            
+        self.step_count = 0
+        self.net = pn.case14()
+        
+        # Start the day with slight variance
+        stress_factor = self.np_random.uniform(1.05, 1.15)
+        self.net.load['p_mw'] *= stress_factor
+        self.net.load['q_mvar'] *= stress_factor 
         
         try:
-            pp.runpp(self.net)
+            pp.runpp(self.net, numba=False)
             obs = self.net.res_bus.vm_pu.values.astype(np.float32)
         except:
-            obs = np.ones(self.num_buses, dtype=np.float32)
-            
+            obs = np.ones(14, dtype=np.float32)
+
         return obs, {}
 
     def step(self, action):
-        """Agent takes an action, environment reacts."""
-        self.current_step += 1
-        reward = 0
-        terminated = False 
-        truncated = False  
+        self.step_count += 1
+        
+        # 1. AI Load Shedding Decision
+        shed_multipliers = [1.0, 0.95, 0.90, 0.80]
+        self.net.load['p_mw'] *= shed_multipliers[action]
+        self.net.load['q_mvar'] *= shed_multipliers[action]
 
-        # --- A. EXECUTE ACTION ---
-        if action > 0:
-            bus_index = self.load_indices[action-1]
-            load_id = self.net.load[self.net.load.bus == bus_index].index[0]
-            current_load = self.net.load.at[load_id, 'p_mw']
-            self.net.load.at[load_id, 'p_mw'] = current_load * 0.8 # Shed 20%
-            reward -= 0.1  # Small penalty for turning off power
+        # 2. STATISTICAL WEATHER VARIANCE
+        # 70% chance the load spikes (Heatwave), 30% chance it drops (Cooling)
+        # Replaced .rand() with .random() to match the modern numpy API
+        if self.np_random.random() > 0.30:
+            surge = self.np_random.uniform(1.02, 1.06)
+        else:
+            surge = self.np_random.uniform(0.95, 0.99)
+            
+        self.net.load['p_mw'] *= surge
+        self.net.load['q_mvar'] *= surge
 
-        # --- B. INJECT RANDOM FAULT (At step 10) ---
-        if self.current_step == 10: 
-            self.net.line.loc[1, 'in_service'] = False
+        # 3. "BLACK SWAN" HARDWARE FAILURE
+        # 8% chance of a catastrophic line break at hour 14.
+        if self.step_count == 14 and self.np_random.random() < 0.08:
+            self.net.line.at[0, 'in_service'] = False
 
-        # --- C. RUN PHYSICS & CALCULATE REWARD ---
+        # 4. Calculate Physics
         try:
-            pp.runpp(self.net)
+            pp.runpp(self.net, numba=False)
             voltages = self.net.res_bus.vm_pu.values
             min_voltage = np.min(voltages)
-            
-            if min_voltage < 0.90:
-                reward -= 100 # Huge penalty for Blackout
-                terminated = True
-            elif min_voltage < 0.95:
-                reward -= 5 # Penalty for Unstable Voltage
-            else:
-                reward += 1 # Positive reward for Stable Grid
+            obs = voltages.astype(np.float32)
+        except:
+            # Grid collapse (Power flow did not converge)
+            obs = np.zeros(14, dtype=np.float32)
+            min_voltage = 0.0
 
-        except pp.LoadflowNotConverged:
-            voltages = np.zeros(self.num_buses)
-            reward -= 100
-            terminated = True
+        # 5. Reward Logic
+        if min_voltage < 0.90:
+            reward = -100 # BLACKOUT
+            done = True
+        elif min_voltage < 0.95:
+            reward = -10 # WARNING/UNSTABLE
+            done = False
+        else:
+            reward = 1 # HEALTHY
+            done = False
 
-        if self.current_step >= 25:
-            truncated = True
+        if self.step_count >= self.max_steps:
+            done = True
 
-        return voltages.astype(np.float32), reward, terminated, truncated, {}
-
-# --- TEST SCRIPT ---
-if __name__ == "__main__":
-    print("--- 🚀 Testing Member A's RL Gym Environment ---")
-    env = GridBlackoutEnv()
-    obs, _ = env.reset()
-    
-    print(f"Initial State (Voltages):\n{obs}\n")
-    print("Simulating 5 random AI actions...")
-    
-    for i in range(5):
-        action = env.action_space.sample()
-        obs, reward, done, _, _ = env.step(action)
-        print(f"Step {i+1} | Action: {action} | Reward: {reward:.2f} | GameOver: {done}")
-        if done: break
-    print("\n✅ Member A Week 5 Task Complete: RL Gym Ready!")
+        return obs, reward, done, False, {}
