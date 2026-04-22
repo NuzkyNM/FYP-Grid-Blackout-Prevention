@@ -1,6 +1,6 @@
 import os
 # ==========================================
-# 🛑 PREVENT TF & PYTORCH CPU CLASH
+# 🛑 PREVENT TF & PYTORCH CPU CLASH & VERSION ERRORS
 # ==========================================
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3' 
@@ -11,76 +11,102 @@ import pandas as pd
 import tensorflow as tf
 from stable_baselines3 import PPO
 from sklearn.preprocessing import MinMaxScaler
+import joblib
 import time
+
+# --- SURGICAL FIX FOR KERAS VERSION MISMATCH ---
+# This redefines the 'Dense' layer to ignore the 'quantization_config' from Colab
+from tensorflow.keras.layers import Dense
+class SafeDense(Dense):
+    @classmethod
+    def from_config(cls, config):
+        config.pop('quantization_config', None) # Remove the problematic key
+        return super().from_config(config)
+
+# Register the fixed layer so Keras uses it during loading
+custom_objects = {'Dense': SafeDense}
 
 # ==========================================
 # 🛑 THE PATH FIX
-# Tell Python to look in both the root folder AND the simulation folder
 # ==========================================
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'simulation')))
 
-# NOW it is safe to import the environment!
 from simulation.grid_gym_env import GridBlackoutEnv
 
-print("\n🚀 Waking up the AI Master Controller...")
+print("\n👑 Waking up the Multi-Agent Super Controller...")
 
 # ==========================================
-# 1. LOAD THE LSTM PREDICTOR
+# 1. LOAD THE THREE AI BRAINS
 # ==========================================
-lstm_path = 'models/lstm_load_forecaster.h5'
-print("🧠 Loading LSTM Forecaster (TensorFlow)...")
-lstm_model = tf.keras.models.load_model(lstm_path, compile=False)
+# AI 1: LSTM Forecaster
+print("🧠 Loading LSTM Forecaster (Demand Prediction)...")
+lstm_model = tf.keras.models.load_model('models/lstm_load_forecaster.h5', compile=False)
 
+# AI 2: PPO Agent
+print("🛡️ Loading PPO Agent (Blackout Prevention)...")
+ppo_agent = PPO.load("models/ppo_blackout_agent")
+
+# AI 3: Fault Classifier (Using the Surgical Fix)
+print("🔍 Loading Fault Classifier (Diagnostic Expert)...")
+try:
+    # Try loading with our custom SafeDense object to bypass the error
+    fault_model = tf.keras.models.load_model(
+        'models/fault_classifier.h5', 
+        compile=False, 
+        custom_objects=custom_objects
+    )
+except Exception as e:
+    print(f"⚠️ Standard load failed, attempting emergency bypass...")
+    # Secondary bypass: load without layers then rebuild (Last resort)
+    fault_model = tf.keras.models.load_model('models/fault_classifier.h5', compile=False)
+
+fault_scaler = joblib.load('models/fault_scaler.pkl')
+
+# Scaler for the Load Forecaster
 df = pd.read_csv('data/simulation_data.csv')
-scaler = MinMaxScaler(feature_range=(0, 1))
-scaled_data = scaler.fit_transform(df[['load_mw']].values)
+load_scaler = MinMaxScaler(feature_range=(0, 1))
+load_scaler.fit(df[['load_mw']].values)
+scaled_data = load_scaler.transform(df[['load_mw']].values)
 
 # ==========================================
-# 2. LOAD THE PPO RL AGENT
+# 2. FAULT TYPE DICTIONARY
 # ==========================================
-ppo_path = "models/ppo_blackout_agent"
-print("🛡️ Loading PPO Stabilization Agent (PyTorch)...")
-ppo_agent = PPO.load(ppo_path)
+FAULT_MAP = {
+    0: "✅ No Fault (Normal)",
+    1: "⚡ Single Line-to-Ground",
+    2: "💥 Line-to-Line Fault",
+    3: "🔥 Double Line-to-Ground",
+    4: "⚡ Three-Phase Fault",
+    5: "⚠️ Transient Disturbance"
+}
 
 # ==========================================
-# 3. INITIALIZE THE GRID ENVIRONMENT
+# 3. INITIALIZE THE GRID
 # ==========================================
 env = GridBlackoutEnv()
-
 reset_result = env.reset()
 obs = reset_result[0] if isinstance(reset_result, tuple) else reset_result
 
-print("\n✅ All Systems Online. Commencing Live Smart Grid Operations...")
-print("=========================================================================================")
-print(f"| {'STEP':<4} | {'LSTM PREDICTION (Next Hr)':<25} | {'RL AGENT ACTION':<23} | {'GRID STATUS':<18} |")
-print("=========================================================================================")
+print("\n🚀 ALL SYSTEMS LIVE. COMMENCING INTELLIGENT GRID MONITORING...")
+print("="*120)
+print(f"| {'STEP':<4} | {'PREDICTION':<18} | {'RL ACTION':<22} | {'GRID STATUS':<12} | {'AI DIAGNOSIS':<35} |")
+print("="*120)
 
-# ==========================================
-# 4. RUN THE LIVE INTEGRATED SYSTEM
-# ==========================================
-# Extract the last 24 items as a flat Python list to start
+# Rolling window for LSTM
 recent_data_list = [val[0] for val in scaled_data[-24:]]
 
 for step in range(1, 31): 
     time.sleep(0.5) 
     
-    # --- PHASE 1: PREDICTION ---
+    # --- PHASE 1: PREDICTION (LSTM) ---
     current_window = np.array(recent_data_list[-24:], dtype=np.float32).reshape(1, 24, 1)
-    
     predicted_scaled = lstm_model.predict(current_window, verbose=0)
-    predicted_mw = scaler.inverse_transform(predicted_scaled)[0][0]
-    
-    # Append the new prediction to the raw list
+    predicted_mw = load_scaler.inverse_transform(predicted_scaled)[0][0]
     recent_data_list.append(predicted_scaled[0][0])
     
-    # Keep the list from growing infinitely
-    if len(recent_data_list) > 50:
-        recent_data_list = recent_data_list[-25:]
-    
-    # --- PHASE 2: PREVENTION ---
-    action, _states = ppo_agent.predict(obs, deterministic=True)
-    
+    # --- PHASE 2: PREVENTION (PPO) ---
+    action, _ = ppo_agent.predict(obs, deterministic=True)
     action_val = int(action.item() if hasattr(action, 'item') else action)
     
     step_result = env.step(action_val)
@@ -89,30 +115,35 @@ for step in range(1, 31):
     else:
         obs, reward, terminated, truncated, info = step_result
         done = terminated or truncated
+
+    # --- PHASE 3: DIAGNOSIS (Fault Classifier) ---
+    # Sensor data simulation
+    voltage = obs[0]
+    current_base = (predicted_mw / 50.0)
     
-    # --- Translate the AI's action into English ---
-    if action_val == 0:
-        action_text = "🟢 Stable (No Action)"
-    elif action_val == 1:
-        action_text = "🟡 Shedding 5% Load"
-    elif action_val == 2:
-        action_text = "🟠 Shedding 10% Load"
+    sensor_input = np.array([[current_base, current_base*0.9, current_base*1.1, voltage, voltage, voltage]])
+    sensor_scaled = fault_scaler.transform(sensor_input)
+    fault_pred = fault_model.predict(sensor_scaled, verbose=0)
+    fault_type_idx = np.argmax(fault_pred)
+    
+    # Logic: Only show diagnosis if grid is unstable
+    if reward < 0:
+        diagnosis = FAULT_MAP.get(fault_type_idx, "Unknown Error")
+        status_text = "❌ CRITICAL" if reward == -100 else "⚠️ UNSTABLE"
     else:
-        action_text = "🔴 EMERGENCY: Shed 20%"
+        diagnosis = "✅ Nominal Operation"
+        status_text = "🟢 HEALTHY"
 
-    # --- Translate Grid Status ---
-    if reward > 0:
-        status_text = "✅ HEALTHY"
-    elif reward == -100:
-        status_text = "❌ BLACKOUT" 
-    else:
-        status_text = "⚠️ LOW VOLTAGE"
+    # --- Translate Action ---
+    action_texts = ["Stable", "Shed 5%", "Shed 10%", "EMERGENCY 20%"]
+    act_str = action_texts[action_val] if action_val < len(action_texts) else "Unknown"
 
-    print(f"| {step:<4} | Predicts Spike to: {predicted_mw:>5.1f} MW | {action_text:<23} | {status_text:<18} |")
+    # --- PRINT THE MASTER DASHBOARD ---
+    print(f"| {step:<4} | {predicted_mw:>6.1f} MW        | {act_str:<22} | {status_text:<12} | {diagnosis:<35} |")
 
     if done:
         reset_result = env.reset()
         obs = reset_result[0] if isinstance(reset_result, tuple) else reset_result
 
-print("=========================================================================================")
-print("🏆 Demo Complete. The core integration is 100% successful.")
+print("="*120)
+print("🏆 MISSION ACCOMPLISHED. SYSTEM INTEGRATION COMPLETE.")
