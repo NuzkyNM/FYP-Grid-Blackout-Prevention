@@ -1,18 +1,21 @@
 import os
+import sys
+import time
+import numpy as np
+import pandas as pd
+import joblib
+import warnings
+
 # ==========================================
 # 🛑 PREVENT TF & PYTORCH CPU CLASH & VERSION ERRORS
 # ==========================================
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3' 
+warnings.filterwarnings('ignore')
 
-import sys
-import numpy as np
-import pandas as pd
 import tensorflow as tf
 from stable_baselines3 import PPO
 from sklearn.preprocessing import MinMaxScaler
-import joblib
-import time
 
 # --- SURGICAL FIX FOR KERAS VERSION MISMATCH ---
 # This redefines the 'Dense' layer to ignore the 'quantization_config' from Colab
@@ -35,51 +38,48 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 's
 from simulation.grid_gym_env import GridBlackoutEnv
 
 print("\n👑 Waking up the Multi-Agent Super Controller...")
+time.sleep(1)
 
 # ==========================================
 # 1. LOAD THE THREE AI BRAINS
 # ==========================================
-# AI 1: LSTM Forecaster
-print("🧠 Loading LSTM Forecaster (Demand Prediction)...")
-lstm_model = tf.keras.models.load_model('models/lstm_load_forecaster.h5', compile=False)
-
-# AI 2: PPO Agent
-print("🛡️ Loading PPO Agent (Blackout Prevention)...")
-ppo_agent = PPO.load("models/ppo_blackout_agent")
-
-# AI 3: Fault Classifier (Using the Surgical Fix)
-print("🔍 Loading Fault Classifier (Diagnostic Expert)...")
 try:
-    # Try loading with our custom SafeDense object to bypass the error
+    print("🧠 Loading LSTM Forecaster (Demand Prediction)...")
+    lstm_model = tf.keras.models.load_model('models/lstm_load_forecaster.h5', compile=False)
+    
+    print("🛡️ Loading PPO Agent (Blackout Prevention)...")
+    ppo_agent = PPO.load("models/ppo_blackout_agent")
+    
+    print("🔍 Loading Fault Classifier (Diagnostic Expert)...")
     fault_model = tf.keras.models.load_model(
         'models/fault_classifier.h5', 
         compile=False, 
         custom_objects=custom_objects
     )
+    fault_scaler = joblib.load('models/fault_scaler.pkl')
+    fault_encoder = joblib.load('models/fault_encoder.pkl')
 except Exception as e:
-    print(f"⚠️ Standard load failed, attempting emergency bypass...")
-    # Secondary bypass: load without layers then rebuild (Last resort)
-    fault_model = tf.keras.models.load_model('models/fault_classifier.h5', compile=False)
-
-fault_scaler = joblib.load('models/fault_scaler.pkl')
-
-# Scaler for the Load Forecaster
-df = pd.read_csv('data/simulation_data.csv')
-load_scaler = MinMaxScaler(feature_range=(0, 1))
-load_scaler.fit(df[['load_mw']].values)
-scaled_data = load_scaler.transform(df[['load_mw']].values)
+    print(f"❌ ERROR: Missing a model file. Did you put all 5 files in the right folders? \nDetails: {e}")
+    sys.exit()
 
 # ==========================================
-# 2. FAULT TYPE DICTIONARY
+# 2. LOAD HISTORICAL DATA TO SEED LSTM
 # ==========================================
-FAULT_MAP = {
-    0: "✅ No Fault (Normal)",
-    1: "⚡ Single Line-to-Ground",
-    2: "💥 Line-to-Line Fault",
-    3: "🔥 Double Line-to-Ground",
-    4: "⚡ Three-Phase Fault",
-    5: "⚠️ Transient Disturbance"
-}
+try:
+    df = pd.read_csv('data/competition_training_data.csv')
+    
+    # Scale exactly like we did in Colab training
+    scaling_factor = 300.0 / df['PJM_Load'].max()
+    scaled_physics_data = (df['PJM_Load'] * scaling_factor).values.reshape(-1, 1)
+    
+    load_scaler = MinMaxScaler(feature_range=(0, 1))
+    normalized_data = load_scaler.fit_transform(scaled_physics_data)
+    
+    # Grab the last 24 hours of data to jumpstart the AI memory
+    current_window = normalized_data[-24:].reshape(1, 24, 1)
+except Exception as e:
+    print(f"❌ ERROR: Could not load 'competition_training_data.csv' in the data/ folder. \nDetails: {e}")
+    sys.exit()
 
 # ==========================================
 # 3. INITIALIZE THE GRID
@@ -89,21 +89,20 @@ reset_result = env.reset()
 obs = reset_result[0] if isinstance(reset_result, tuple) else reset_result
 
 print("\n🚀 ALL SYSTEMS LIVE. COMMENCING INTELLIGENT GRID MONITORING...")
-print("="*120)
-print(f"| {'STEP':<4} | {'PREDICTION':<18} | {'RL ACTION':<22} | {'GRID STATUS':<12} | {'AI DIAGNOSIS':<35} |")
-print("="*120)
+print("="*115)
+print(f"| {'STEP':<4} | {'PREDICTED LOAD':<15} | {'RL ACTION':<15} | {'VOLTAGE':<10} | {'AI DIAGNOSIS':<35} |")
+print("="*115)
 
-# Rolling window for LSTM
-recent_data_list = [val[0] for val in scaled_data[-24:]]
-
-for step in range(1, 31): 
-    time.sleep(0.5) 
+# ==========================================
+# 4. THE LIVE CONTROL LOOP
+# ==========================================
+for step in range(1, 25): 
+    time.sleep(1.5) 
     
     # --- PHASE 1: PREDICTION (LSTM) ---
-    current_window = np.array(recent_data_list[-24:], dtype=np.float32).reshape(1, 24, 1)
     predicted_scaled = lstm_model.predict(current_window, verbose=0)
-    predicted_mw = load_scaler.inverse_transform(predicted_scaled)[0][0]
-    recent_data_list.append(predicted_scaled[0][0])
+    pred_scaled_down = load_scaler.inverse_transform(predicted_scaled)[0][0]
+    predicted_mw = pred_scaled_down / scaling_factor
     
     # --- PHASE 2: PREVENTION (PPO) ---
     action, _ = ppo_agent.predict(obs, deterministic=True)
@@ -116,34 +115,49 @@ for step in range(1, 31):
         obs, reward, terminated, truncated, info = step_result
         done = terminated or truncated
 
+    min_voltage = np.min(obs)
+
     # --- PHASE 3: DIAGNOSIS (Fault Classifier) ---
-    # Sensor data simulation
-    voltage = obs[0]
-    current_base = (predicted_mw / 50.0)
+    # Construct exact 4 features expected by our new DNN: Voltage, Current, Power, Frequency
+    simulated_current = 10.0 if min_voltage > 0.95 else 25.0
+    simulated_power = 2.0 if min_voltage > 0.95 else 5.0
+    simulated_freq = 50.0 if min_voltage > 0.95 else 49.5
     
-    sensor_input = np.array([[current_base, current_base*0.9, current_base*1.1, voltage, voltage, voltage]])
+    sensor_input = np.array([[min_voltage, simulated_current, simulated_power, simulated_freq]])
     sensor_scaled = fault_scaler.transform(sensor_input)
     fault_pred = fault_model.predict(sensor_scaled, verbose=0)
     fault_type_idx = np.argmax(fault_pred)
     
-    # Logic: Only show diagnosis if grid is unstable
-    if reward < 0:
-        diagnosis = FAULT_MAP.get(fault_type_idx, "Unknown Error")
-        status_text = "❌ CRITICAL" if reward == -100 else "⚠️ UNSTABLE"
-    else:
-        diagnosis = "✅ Nominal Operation"
-        status_text = "🟢 HEALTHY"
+    # Translate math back to English automatically
+    diagnosis = fault_encoder.inverse_transform([fault_type_idx])[0]
 
-    # --- Translate Action ---
-    action_texts = ["Stable", "Shed 5%", "Shed 10%", "EMERGENCY 20%"]
+    # Dashboard color logic
+    if min_voltage < 0.90:
+        v_display = f"⚠️ {min_voltage:.2f} PU"
+        diag_display = f"❌ CRITICAL: {diagnosis}"
+    elif min_voltage < 0.95:
+        v_display = f"⚠️ {min_voltage:.2f} PU"
+        diag_display = f"🔴 WARNING: {diagnosis}"
+    else:
+        v_display = f"{min_voltage:.2f} PU"
+        diag_display = f"🟢 HEALTHY: {diagnosis}"
+
+    # Translate RL Action
+    action_texts = ["Maintain", "Shed 5%", "Shed 10%", "EMERGENCY 20%"]
     act_str = action_texts[action_val] if action_val < len(action_texts) else "Unknown"
 
     # --- PRINT THE MASTER DASHBOARD ---
-    print(f"| {step:<4} | {predicted_mw:>6.1f} MW        | {act_str:<22} | {status_text:<12} | {diagnosis:<35} |")
+    print(f"| {step:<4} | {predicted_mw:>8.2f} MW    | {act_str:<15} | {v_display:<10} | {diag_display:<35} |")
+
+    # Update the sliding window for the next hour
+    next_input = np.array([[[predicted_scaled[0][0]]]])
+    current_window = np.append(current_window[:, 1:, :], next_input, axis=1)
 
     if done:
-        reset_result = env.reset()
-        obs = reset_result[0] if isinstance(reset_result, tuple) else reset_result
+        print("-" * 115)
+        print("🛑 SIMULATION TERMINATED: Critical Grid Instability.")
+        break
 
-print("="*120)
-print("🏆 MISSION ACCOMPLISHED. SYSTEM INTEGRATION COMPLETE.")
+if not done:
+    print("="*115)
+    print("🏆 MISSION ACCOMPLISHED. SYSTEM INTEGRATION COMPLETE.")
