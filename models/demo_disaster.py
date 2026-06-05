@@ -22,15 +22,12 @@ from tensorflow.keras.layers import Dense
 # --- THE BULLETPROOF KERAS FIX ---
 class SafeDense(Dense):
     def __init__(self, units, **kwargs):
-        # Strip the problematic Colab configuration
         kwargs.pop('quantization_config', None)
-        # Properly initialize the parent class so '_name' is created
         super(SafeDense, self).__init__(units=units, **kwargs)
 
     @classmethod
     def from_config(cls, config):
         config.pop('quantization_config', None)
-        # Rebuild the layer correctly
         return cls(**config)
 
 custom_objects = {'Dense': SafeDense}
@@ -39,7 +36,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'simulation')))
 from simulation.grid_gym_env import GridBlackoutEnv
 
-print("\n👑 Waking up the Multi-Agent Super Controller (DISASTER MODE)...")
+print("\n👑 Waking up the Multi-Agent Super Controller (PHASE 4: 14-BUS TELEMETRY)...")
 time.sleep(1)
 
 # ==========================================
@@ -75,38 +72,80 @@ normalized_data = load_scaler.fit_transform(scaled_physics_data)
 current_window = normalized_data[-24:].reshape(1, 24, 1)
 
 # ==========================================
-# 3. INITIALIZE THE GRID 
+# 3. INITIALIZE THE GRID & CONTROL FILES
 # ==========================================
 env = GridBlackoutEnv()
 reset_result = env.reset()
 obs = reset_result[0] if isinstance(reset_result, tuple) else reset_result
 
-# Create folder for dashboard data (we will use this later)
 os.makedirs('live_data', exist_ok=True)
+control_file = 'live_data/control.json'
 
-print("\n🚀 ALL SYSTEMS LIVE. COMMENCING INTELLIGENT GRID MONITORING...")
+# Expanded Control Dictionary for Advanced Controls
+with open(control_file, 'w') as f:
+    json.dump({"inject_fault": False, "target_bus": "ALL", "manual_load": 1.0}, f)
+
+print("\n🚀 ALL SYSTEMS LIVE. COMMENCING ENDLESS GRID MONITORING...")
+print("Press Ctrl+C to stop the simulation.")
 print("="*115)
 print(f"| {'STEP':<4} | {'PREDICTED LOAD':<15} | {'RL ACTION':<15} | {'VOLTAGE':<10} | {'AI DIAGNOSIS':<35} |")
 print("="*115)
 
 # ==========================================
-# 4. THE LIVE CONTROL LOOP (WITH DISASTER)
+# 4. THE LIVE CONTROL LOOP (ENDLESS)
 # ==========================================
-for step in range(1, 35): 
+step = 0
+fault_timer = 0
+active_target_bus = "ALL"
+
+while True: 
+    step += 1
     time.sleep(1.5) 
     
-    # 💥 THE DISASTER INJECTOR 💥
-    if step == 15:
-        print("="*115)
-        print("⚡💥 WARNING: SEVERE LIGHTNING STRIKE DETECTED ON MAIN TRANSFORMER 💥⚡")
-        print("📉 INJECTING MASSIVE VOLTAGE DROP AND LOAD SPIKE...")
-        print("="*115)
-        time.sleep(2)
-        # Artificially crush the voltage to trigger the PPO and DNN
-        obs = np.array(obs) - 0.15 
-    elif step == 16 or step == 17:
-        # Keep it distressed for a couple of steps so the AI has to fight it
-        obs = np.array(obs) - 0.10
+    # --- 💥 READ DASHBOARD BUTTON (Advanced Command Bridge) ---
+    try:
+        with open(control_file, 'r') as f:
+            control_data = json.load(f)
+            
+        if control_data.get("inject_fault") == True:
+            active_target_bus = control_data.get("target_bus", "ALL")
+            manual_load = float(control_data.get("manual_load", 1.0))
+            
+            print("="*115)
+            if active_target_bus == "ALL":
+                print(f"⚡💥 MANUAL OVERRIDE: GLOBAL LIGHTNING STRIKE INJECTED (Load Multiplier: {manual_load}x) 💥⚡")
+            else:
+                print(f"⚡💥 MANUAL OVERRIDE: TARGETED STRIKE ON BUS {active_target_bus} (Load Multiplier: {manual_load}x) 💥⚡")
+            print("="*115)
+            
+            fault_timer = 3 
+            
+            # ⚙️ Apply Manual Load Surge to Physics Engine
+            if manual_load != 1.0:
+                env.net.load['p_mw'] *= manual_load
+                env.net.load['q_mvar'] *= manual_load
+            
+            # Instantly reset the file so it doesn't loop forever
+            with open(control_file, 'w') as f:
+                json.dump({"inject_fault": False, "target_bus": "ALL", "manual_load": 1.0}, f)
+    except Exception:
+        pass 
+        
+    # --- 💥 APPLY THE FAULT (Global or Targeted) ---
+    if fault_timer > 0:
+        drop_amount = 0.15 if fault_timer == 3 else 0.10
+        obs = np.array(obs) # Ensure it's a numpy array
+        
+        if active_target_bus == "ALL":
+            obs = obs - drop_amount # Global drop
+        else:
+            try:
+                bus_idx = int(active_target_bus)
+                obs[bus_idx] -= (drop_amount + 0.15) # Heavier localized drop
+            except:
+                obs = obs - drop_amount # Fallback to global if parsing fails
+                
+        fault_timer -= 1
 
     # --- PHASE 1: PREDICTION (LSTM) ---
     predicted_scaled = lstm_model.predict(current_window, verbose=0)
@@ -125,7 +164,14 @@ for step in range(1, 35):
         done = terminated or truncated
 
     min_voltage = np.min(obs)
-    obs = next_obs # Update observation for next loop
+    
+    # Dashboard logic
+    if min_voltage < 0.90:
+        dash_status = "Unstable"
+    elif min_voltage < 0.95:
+        dash_status = "Warning"
+    else:
+        dash_status = "Stable"
 
     # --- PHASE 3: DIAGNOSIS (DNN) ---
     simulated_current = 10.0 if min_voltage > 0.95 else 35.0 
@@ -138,45 +184,46 @@ for step in range(1, 35):
     fault_type_idx = np.argmax(fault_pred)
     diagnosis = fault_encoder.inverse_transform([fault_type_idx])[0]
 
-    # Dashboard string logic
-    if min_voltage < 0.90:
-        v_display = f"⚠️ {min_voltage:.2f} PU"
-        diag_display = f"❌ CRITICAL: {diagnosis}"
-        dash_status = "Unstable"
-    elif min_voltage < 0.95:
-        v_display = f"⚠️ {min_voltage:.2f} PU"
-        diag_display = f"🔴 WARNING: {diagnosis}"
-        dash_status = "Warning"
-    else:
-        v_display = f"{min_voltage:.2f} PU"
-        diag_display = f"🟢 HEALTHY: None" 
-        dash_status = "Stable"
-
+    v_display = f"{'⚠️ ' if min_voltage < 0.95 else ''}{min_voltage:.2f} PU"
+    diag_display = f"{'🟢 HEALTHY' if dash_status == 'Stable' else '❌ CRITICAL'}: {diagnosis}"
     action_texts = ["Maintain", "Shed 5%", "Shed 10%", "EMERGENCY 20%"]
     act_str = action_texts[action_val] if action_val < len(action_texts) else "Unknown"
 
     print(f"| {step:<4} | {predicted_mw:>8.2f} MW    | {act_str:<15} | {v_display:<10} | {diag_display:<35} |")
 
-    # Save background JSON data
+    # ==========================================
+    # 5. 📡 EXPORT TO WEB DASHBOARD (Now with 14 Buses!)
+    # ==========================================
     sensor_data = {
         "step": step,
         "timestamp": time.strftime("%H:%M:%S"),
         "load_mw": round(predicted_mw, 2),
         "voltage_pu": round(float(min_voltage), 4),
-        "status": dash_status
+        "status": dash_status,
+        "bus_voltages": [round(float(v), 4) for v in obs] # ⬅️ NEW: Exporting all 14 nodes!
     }
     with open('live_data/sensor_readings.json', 'w') as f:
         json.dump(sensor_data, f)
         
     pred_data = {
         "step": step,
-        "predicted_load_mw": round(predicted_mw * (1.15 if step >= 15 and step <= 17 else 1.02), 2)
+        "predicted_load_mw": round(predicted_mw * (1.15 if fault_timer > 0 else 1.02), 2)
     }
     with open('live_data/prediction.json', 'w') as f:
         json.dump(pred_data, f)
 
     next_input = np.array([[[predicted_scaled[0][0]]]])
     current_window = np.append(current_window[:, 1:, :], next_input, axis=1)
+    
+    obs = next_obs # Update observation for next loop
 
-print("="*115)
-print("🛡️ DISASTER SURVIVED. AI SUCCESSFULLY STABILIZED THE GRID.")
+    # --- 🔄 AUTO-RESET LOGIC ---
+    if done:
+        print("="*115)
+        print("🔄 SYSTEM AUTO-RESET: Simulation episode complete or critical collapse occurred.")
+        print("🛠️ Virtual maintenance crews have restored the grid to a healthy baseline.")
+        print("="*115)
+        reset_result = env.reset()
+        obs = reset_result[0] if isinstance(reset_result, tuple) else reset_result
+        fault_timer = 0
+        current_window = normalized_data[-24:].reshape(1, 24, 1)
