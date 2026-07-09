@@ -112,6 +112,15 @@ prediction = get_ai_prediction()
 
 # Update history and logs if new data arrives
 if data:
+    # 🔄 REBOOT DETECTOR (Fixes the start-up glitch spike!)
+    # If the new step is smaller than the last recorded step, the backend was restarted. Wipe the graph!
+    if st.session_state.steps and data['step'] < st.session_state.steps[-1]:
+        st.session_state.steps = []
+        st.session_state.load_history = []
+        st.session_state.pred_history = []
+        st.session_state.logs = []
+        st.session_state.alarm_triggered = False
+
     if not st.session_state.steps or data['step'] != st.session_state.steps[-1]:
         st.session_state.steps.append(data['step'])
         st.session_state.load_history.append(data['load_mw'])
@@ -170,6 +179,15 @@ col_main, col_side = st.columns([3, 1])
 with col_main:
     st.subheader("📈 Real-Time Load & Prediction Trend")
     if st.session_state.steps:
+        # 🔍 DYNAMIC ZOOM FIX: Calculate tight boundaries to make small differences huge!
+        all_y_values = st.session_state.load_history + [v for v in st.session_state.pred_history if v is not None]
+        if all_y_values:
+            y_min = min(all_y_values) - 500
+            y_max = max(max(all_y_values) + 500, 39000) # Ensures the red capacity line is always visible with some padding
+            dynamic_y_range = [y_min, y_max]
+        else:
+            dynamic_y_range = [25000, 45000]
+
         fig = go.Figure()
         fig.add_trace(go.Scatter(
             x=st.session_state.steps, 
@@ -192,7 +210,7 @@ with col_main:
             template="plotly_dark",
             xaxis_title="Simulation Step",
             yaxis_title="Load Demand (MW)",
-            yaxis_range=[25000, 45000], # 🔍 ZOOM IN FIX: Cuts out empty space so spikes look massive!
+            yaxis_range=dynamic_y_range, # 🔍 FULLY DYNAMIC Y-AXIS ENABLED HERE!
             margin=dict(l=0, r=0, t=40, b=0), # Increased top margin slightly
             height=350,
             # 🔧 FIX: Moved legend to the TOP LEFT (x=0) so it doesn't collide with the tool menu on the right!
@@ -261,23 +279,36 @@ with col_side:
     st.markdown("---")
 
     st.subheader("🔔 System Health")
+
+    # 🛡️ THE BULLETPROOF FIX: We create 3 permanent, fixed "slots" on the screen.
+    # This completely stops Streamlit from duplicating or ghosting elements!
+    warning_slot = st.empty()
+    status_slot = st.empty()
+    audio_slot = st.empty()
+
+    # 1. 🚨 Manage the Warning
+    if prediction and prediction['predicted_load_mw'] > 38000 and data and data['status'] == "Unstable":
+        warning_slot.error("🚨 AI WARNING: Predicted load approaching critical capacity!")
+    else:
+        warning_slot.empty()
+
+    # 2. 🟢 Manage the Status Card
     if data:
         css_class = "critical-pulse" if data['status'] == "Unstable" else ""
         bg_color = "#2ecc71" if data['status'] == "Stable" else ("#f1c40f" if data['status'] == "Warning" else "#e74c3c")
         
-        st.markdown(f"""
+        status_slot.markdown(f"""
             <div class="status-card {css_class}" style="background-color: {bg_color}22; border: 2px solid {bg_color};">
                 <h2 style="color: {bg_color}; margin:0;">{data['status'].upper()}</h2>
                 <p style="margin:0; font-size: 0.9em; color: #ccc;">Avg Voltage: {data['voltage_pu']:.4f} p.u.</p>
             </div>
         """, unsafe_allow_html=True)
         
-        # 🔊 ALARM SOUND LOGIC (BULLETPROOF JS CACHED VERSION)
-        if data['status'] == "Unstable":
-            if not st.session_state.alarm_triggered:
-                if AUDIO_BASE64:
-                    # Inject an invisible JavaScript Audio player attached to the main window
-                    # This escapes the Streamlit DOM wipe and guarantees the sound plays fully!
+    # 3. 🔊 Manage the Audio Alarm
+    if data and data['status'] == "Unstable":
+        if not st.session_state.alarm_triggered:
+            if AUDIO_BASE64:
+                with audio_slot:
                     components.html(
                         f"""
                         <script>
@@ -292,28 +323,17 @@ with col_side:
                         """,
                         width=0, height=0
                     )
-                else:
-                    st.error("⚠️ Alarm sound file 'fault_alarm.wav' not found!")
-                    
-                st.session_state.alarm_triggered = True
-        else:
-            # Reset the alarm tracker once the grid recovers
-            st.session_state.alarm_triggered = False
-    
-    # 🚨 FIX: Bulletproof Warning Logic using st.empty()
-    # This creates a dedicated slot that is EXPLICITLY cleared when the grid is stable,
-    # completely preventing the faded "ghost" duplicates from appearing.
-    warning_placeholder = st.empty()
-    if prediction and prediction['predicted_load_mw'] > 38000 and data and data['status'] != "Stable":
-        warning_placeholder.error("🚨 AI WARNING: Predicted load approaching critical capacity!")
+            st.session_state.alarm_triggered = True
     else:
-        warning_placeholder.empty()
+        # When stable/warning, reset the trigger and CLEAR the audio slot
+        st.session_state.alarm_triggered = False
+        audio_slot.empty()
 
 # ==========================================
 # 📝 NEW INTERACTIVE ACTIVITY LOG TABLE (Moved outside columns for FULL WIDTH!)
 # ==========================================
 st.markdown("---")
-st.subheader("📋 Activity Log") # 🔧 FIX: Renamed header
+st.subheader("📋 Activity Log")
 
 if st.session_state.logs:
     # Convert our list of dictionaries into a Pandas DataFrame
