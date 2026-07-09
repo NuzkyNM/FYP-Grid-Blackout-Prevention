@@ -4,6 +4,8 @@ import json
 import os
 import time
 import plotly.graph_objects as go
+import base64
+import streamlit.components.v1 as components
 
 # 1. Page Configuration
 st.set_page_config(
@@ -11,6 +13,19 @@ st.set_page_config(
     page_icon="⚡",
     layout="wide"
 )
+
+# --- CACHE THE AUDIO FILE ---
+# This prevents lag! It loads the file into memory once instead of reading the hard drive every time.
+@st.cache_data
+def load_audio_base64():
+    try:
+        with open("fault_alarm.wav", "rb") as f:
+            audio_data = f.read()
+            return base64.b64encode(audio_data).decode('utf-8')
+    except FileNotFoundError:
+        return None
+
+AUDIO_BASE64 = load_audio_base64()
 
 # Custom Premium Styling (Added pulsing animation for critical alerts)
 st.markdown("""
@@ -34,21 +49,17 @@ st.markdown("""
         border: 2px solid #e74c3c !important;
         background-color: rgba(231, 76, 60, 0.2) !important;
     }
-    .log-container {
-        background-color: #161b22;
-        padding: 15px;
-        border-radius: 8px;
-        border: 1px solid #30363d;
-        height: 280px;
-        overflow-y: auto;
-        font-family: monospace;
-    }
     .node-card {
         border-radius: 8px;
         padding: 10px;
         text-align: center;
         margin-bottom: 10px;
         font-weight: bold;
+    }
+    /* Hide index column in dataframes for a cleaner look */
+    .stDataFrame {
+        border-radius: 8px;
+        overflow: hidden;
     }
     </style>
     """, unsafe_allow_html=True)
@@ -88,6 +99,12 @@ if 'money_saved' not in st.session_state:
     st.session_state.money_saved = 0
 if 'blackouts_prevented' not in st.session_state:
     st.session_state.blackouts_prevented = 0
+if 'alarm_triggered' not in st.session_state:
+    st.session_state.alarm_triggered = False
+
+# Ensure logs are formatted as dictionaries for the new table update
+if st.session_state.logs and isinstance(st.session_state.logs[0], str):
+    st.session_state.logs = [] # Reset if using the old string format
 
 # --- FETCH DATA ---
 data = get_live_data()
@@ -99,7 +116,25 @@ if data:
         st.session_state.steps.append(data['step'])
         st.session_state.load_history.append(data['load_mw'])
         
-        log_entry = f"[{data['timestamp']}] Step {data['step']}: {data['load_mw']} MW | {data['status']}"
+        # Determine current date
+        current_date = time.strftime("%Y-%m-%d")
+        
+        # Scan for affected buses (Voltage dropping below 0.95 PU means Warning/Unstable)
+        affected_buses = "None"
+        if "bus_voltages" in data:
+            affected = [str(i) for i, v in enumerate(data['bus_voltages']) if v < 0.95]
+            if affected:
+                affected_buses = ", ".join(affected)
+        
+        # 📝 NEW TABLE LOGIC: Added Date and Affected Bus(es)
+        log_entry = {
+            "Date": current_date,
+            "Time": data['timestamp'],
+            "Step": str(data['step']),
+            "Load (MW)": data['load_mw'],
+            "Affected Bus(es)": affected_buses,
+            "Status": data['status']
+        }
         st.session_state.logs.insert(0, log_entry) 
         
         # 💰 ECONOMIC LOGIC
@@ -112,11 +147,12 @@ if data:
         else:
             st.session_state.pred_history.append(None)
 
+    # Keep a slightly larger history for the scrollable table
     if len(st.session_state.steps) > 50:
         st.session_state.steps.pop(0)
         st.session_state.load_history.pop(0)
         st.session_state.pred_history.pop(0)
-    if len(st.session_state.logs) > 50:
+    if len(st.session_state.logs) > 200: # Store up to 200 logs for searching
         st.session_state.logs.pop()
 
 # --- TOP ROW: EXECUTIVE METRICS ---
@@ -156,16 +192,18 @@ with col_main:
             template="plotly_dark",
             xaxis_title="Simulation Step",
             yaxis_title="Load Demand (MW)",
-            margin=dict(l=0, r=0, t=30, b=0),
+            yaxis_range=[25000, 45000], # 🔍 ZOOM IN FIX: Cuts out empty space so spikes look massive!
+            margin=dict(l=0, r=0, t=40, b=0), # Increased top margin slightly
             height=350,
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+            # 🔧 FIX: Moved legend to the TOP LEFT (x=0) so it doesn't collide with the tool menu on the right!
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0)
         )
         st.plotly_chart(fig, use_container_width=True, key="main_chart")
     else:
         st.info("Gathering data points to build trend graph...")
 
     # ==========================================
-    # 🌟 NEW FEATURE: 14-BUS TELEMETRY MAP
+    # 🌟 14-BUS TELEMETRY MAP
     # ==========================================
     st.subheader("📡 14-Bus Node Telemetry")
     if data and "bus_voltages" in data:
@@ -193,6 +231,11 @@ with col_main:
         st.caption("Waiting for telemetry stream...")
 
 with col_side:
+    # ⏸️ PAUSE/RESUME TOGGLE FOR FULLSCREEN
+    st.subheader("⏱️ Display Controls")
+    auto_refresh = st.toggle("🟢 Live Auto-Refresh", value=True, help="Disable this to freeze the dashboard so you can view the graph in Fullscreen without interruptions!")
+    st.markdown("---")
+
     st.subheader("🎛️ Manual Override")
     
     # ⚙️ ADVANCED CONTROLS (Targeted strikes & Load scaling)
@@ -228,25 +271,85 @@ with col_side:
                 <p style="margin:0; font-size: 0.9em; color: #ccc;">Avg Voltage: {data['voltage_pu']:.4f} p.u.</p>
             </div>
         """, unsafe_allow_html=True)
+        
+        # 🔊 ALARM SOUND LOGIC (BULLETPROOF JS CACHED VERSION)
+        if data['status'] == "Unstable":
+            if not st.session_state.alarm_triggered:
+                if AUDIO_BASE64:
+                    # Inject an invisible JavaScript Audio player attached to the main window
+                    # This escapes the Streamlit DOM wipe and guarantees the sound plays fully!
+                    components.html(
+                        f"""
+                        <script>
+                            try {{
+                                var alarm = new window.parent.Audio('data:audio/wav;base64,{AUDIO_BASE64}');
+                                alarm.play();
+                            }} catch (e) {{
+                                var fallback = new Audio('data:audio/wav;base64,{AUDIO_BASE64}');
+                                fallback.play();
+                            }}
+                        </script>
+                        """,
+                        width=0, height=0
+                    )
+                else:
+                    st.error("⚠️ Alarm sound file 'fault_alarm.wav' not found!")
+                    
+                st.session_state.alarm_triggered = True
+        else:
+            # Reset the alarm tracker once the grid recovers
+            st.session_state.alarm_triggered = False
     
-    if prediction and prediction['predicted_load_mw'] > 38000:
-        st.error("🚨 AI WARNING: Predicted load approaching critical capacity!")
-    
-    st.markdown("---")
-    
-    st.subheader("📝 Activity Log")
-    if st.session_state.logs:
-        log_html = "<div class='log-container'>"
-        for log in st.session_state.logs:
-            if "Unstable" in log or "CRITICAL" in log:
-                log_html += f"<div style='padding: 3px 0; color:#ff4b4b;'>🔴 <b>{log}</b></div>"
-            else:
-                log_html += f"<div style='padding: 3px 0; color:#8b949e;'>• {log}</div>"
-        log_html += "</div>"
-        st.markdown(log_html, unsafe_allow_html=True)
+    # 🚨 FIX: Bulletproof Warning Logic using st.empty()
+    # This creates a dedicated slot that is EXPLICITLY cleared when the grid is stable,
+    # completely preventing the faded "ghost" duplicates from appearing.
+    warning_placeholder = st.empty()
+    if prediction and prediction['predicted_load_mw'] > 38000 and data and data['status'] != "Stable":
+        warning_placeholder.error("🚨 AI WARNING: Predicted load approaching critical capacity!")
     else:
-        st.caption("No logs available yet.")
+        warning_placeholder.empty()
+
+# ==========================================
+# 📝 NEW INTERACTIVE ACTIVITY LOG TABLE (Moved outside columns for FULL WIDTH!)
+# ==========================================
+st.markdown("---")
+st.subheader("📋 Activity Log") # 🔧 FIX: Renamed header
+
+if st.session_state.logs:
+    # Convert our list of dictionaries into a Pandas DataFrame
+    df_logs = pd.DataFrame(st.session_state.logs)
+    
+    # 🔍 Add the Search Bar
+    search_query = st.text_input("🔍 Search Logs (Filter by Date, Time, Step, Affected Bus, Status, etc.)", placeholder="e.g., 'Unstable', 'Bus 4', '2026-07-09'").strip()
+    
+    # Filter the DataFrame if the user typed something
+    if search_query:
+        # Check if the search query is in ANY of the columns
+        mask = df_logs.apply(lambda row: row.astype(str).str.contains(search_query, case=False).any(), axis=1)
+        display_df = df_logs[mask]
+    else:
+        display_df = df_logs
+        
+    # Function to color code rows based on the "Status"
+    def highlight_status(row):
+        if row['Status'] == 'Unstable':
+            return ['background-color: rgba(231, 76, 60, 0.3); color: #ff4b4b'] * len(row)
+        elif row['Status'] == 'Warning':
+            return ['color: #f1c40f'] * len(row)
+        else:
+            return ['color: #8b949e'] * len(row)
+
+    # Render the interactive dataframe spanning the FULL width of the page
+    st.dataframe(
+        display_df.style.apply(highlight_status, axis=1),
+        use_container_width=True,
+        height=250, # This height forces the scrollbar to appear!
+        hide_index=True
+    )
+else:
+    st.caption("No logs available yet.")
 
 # --- AUTO-REFRESH LOGIC ---
-time.sleep(1)
-st.rerun()
+if auto_refresh:
+    time.sleep(1)
+    st.rerun()
