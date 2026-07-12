@@ -1,0 +1,22 @@
+@import "tailwindcss";
+
+/* No need for @tailwind directives any more */
+
+/* Custom utilities (if you still want them) */
+@layer utilities {
+  .animate-pulse-slow {
+    animation: pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  }
+}
+
+/* Optional custom glow animation – but note that animate-pulse already exists */
+@keyframes pulse {
+  0%, 100% { opacity: 0.75; }
+  50% { opacity: 0.25; }
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  background-color: #0e1117;
+}

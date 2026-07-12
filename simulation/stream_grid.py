@@ -4,17 +4,29 @@ import os
 import numpy as np
 import pandapower as pp
 import grid_env  # Your Phase 1 grid setup
+from datetime import datetime
 
 print("🚀 Starting Endless Live Grid Simulation...")
 
-# 1. Setup Data Folders
-os.makedirs('data/live_data', exist_ok=True)
-json_path = 'data/live_data/sensor_readings.json'
+# 1. Setup Data Folders (use 'live_data' at project root, not 'data/live_data')
+os.makedirs('live_data', exist_ok=True)
+json_path = 'live_data/sensor_readings.json'
+full_log_path = 'live_data/full_log.json'
 
 # 2. Initialize Grid
 net = grid_env.create_grid()
 base_load = net.load['p_mw'].copy()  # Remember the normal healthy loads
 step = 0
+
+# Load existing full log if present (to continue appending)
+if os.path.exists(full_log_path):
+    try:
+        with open(full_log_path, 'r') as f:
+            full_log = json.load(f)
+    except (json.JSONDecodeError, IOError):
+        full_log = []
+else:
+    full_log = []
 
 while True:
     step += 1
@@ -61,27 +73,63 @@ while True:
         if avg_voltage < 0.95:
             status = "Unstable (Low Voltage)"
             
+        # Get bus voltages as list
+        bus_voltages = net.res_bus.vm_pu.tolist()
+            
     except pp.LoadflowNotConverged:
         # Total Blackout! Physics Engine Crashed
         total_load = 0.0
         avg_voltage = 0.0
         status = "BLACKOUT"
+        bus_voltages = [0.0] * len(net.bus)  # placeholder
 
-    # Create the data packet
+    # ==========================================
+    # 📝 PREPARE LOG ENTRY
+    # ==========================================
+    current_date = datetime.now().strftime("%Y-%m-%d")
+    current_time = time.strftime("%H:%M:%S")
+    
+    # Determine affected buses (voltage < 0.95)
+    affected_buses = [str(i) for i, v in enumerate(bus_voltages) if v < 0.95]
+    affected_buses_str = ", ".join(affected_buses) if affected_buses else "None"
+
+    # ==========================================
+    # 💾 SAVE CURRENT DATA PACKET (for real-time dashboard)
+    # ==========================================
     data_packet = {
         "step": step,
-        "timestamp": time.strftime("%H:%M:%S"),
-        "total_load_mw": round(float(total_load), 2),
-        "avg_voltage_pu": round(float(avg_voltage), 4),
+        "timestamp": current_time,
+        "load_mw": round(float(total_load), 2),           # key used by dashboard
+        "voltage_pu": round(float(avg_voltage), 4),      # key used by dashboard
         "status": status,
+        "bus_voltages": [round(v, 4) for v in bus_voltages],  # added for affected buses
         "lines_inactive": net.line[~net.line['in_service']].index.tolist()
     }
 
-    # Write to JSON for the Dashboard & AI to read
     with open(json_path, 'w') as f:
         json.dump(data_packet, f)
+
+    # ==========================================
+    # 📋 APPEND TO FULL LOG (for Activity Log history)
+    # ==========================================
+    log_entry = {
+        "Date": current_date,
+        "Time": current_time,
+        "Step": str(step),
+        "Load (MW)": round(float(total_load), 2),
+        "Affected Bus(es)": affected_buses_str,
+        "Status": status
+    }
+
+    full_log.append(log_entry)
+    # Keep only last 2000 entries to avoid huge file
+    if len(full_log) > 2000:
+        full_log = full_log[-2000:]
+
+    with open(full_log_path, 'w') as f:
+        json.dump(full_log, f, indent=2)
 
     # Print to terminal so you can see it working
     print(f"Step {step:03d} | Load: {total_load:05.1f} MW | Volt: {avg_voltage:.4f} p.u. | {status}")
     
-    time.sleep(2) # Wait 2 seconds before the next step
+    time.sleep(2)  # Wait 2 seconds before the next step
