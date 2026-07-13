@@ -48,8 +48,9 @@ export default function SmartGridLogin() {
         localStorage.setItem('sessionToken', data.session_token);
       }
 
-      // Redirect to Streamlit dashboard
-      window.location.href = 'http://localhost:8501';
+      // 🔥 PASS A TOKEN TO STREAMLIT
+      const token = btoa('authenticated');   // base64 of "authenticated"
+      window.location.href = `http://localhost:8501?token=${encodeURIComponent(token)}`;
     } catch (err) {
       setError(err.message);
     } finally {

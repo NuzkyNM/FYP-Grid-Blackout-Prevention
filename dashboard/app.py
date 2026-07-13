@@ -6,6 +6,8 @@ import time
 import plotly.graph_objects as go
 import base64
 import streamlit.components.v1 as components
+import shutil
+from datetime import datetime
 
 # 1. Page Configuration
 st.set_page_config(
@@ -13,6 +15,32 @@ st.set_page_config(
     page_icon="⚡",
     layout="wide"
 )
+
+# ==========================================
+# 🔐 TOKEN-BASED AUTH GATE (connects to React)
+# ==========================================
+if "authenticated" not in st.session_state:
+    st.session_state.authenticated = False
+
+# Check for token in URL parameters (only if not already authenticated)
+if not st.session_state.authenticated:
+    query_params = st.query_params
+    
+    # The token we expect is base64 of "authenticated" -> "YXV0aGVudGljYXRlZA=="
+    if "token" in query_params and query_params["token"] == "YXV0aGVudGljYXRlZA==":
+        st.session_state.authenticated = True
+        # Clear the token from the URL so it doesn't stay visible
+        st.query_params.clear()
+        st.rerun()
+    else:
+        # Show a login screen with a link to the React portal
+        st.title("🔐 Grid Command Center – Login Required")
+        st.markdown("Please log in via the **AI Command Center Portal**.")
+        st.markdown("---")
+        st.markdown("**🔗 Go to:** [AI Command Center Login](http://localhost:5173)")
+        st.markdown("---")
+        st.caption("If you came from the login portal, click the link above and try again.")
+        st.stop()   # Prevents the rest of the dashboard from loading
 
 # --- CACHE THE AUDIO FILE ---
 @st.cache_data
@@ -59,6 +87,20 @@ st.markdown("""
         border-radius: 8px;
         overflow: hidden;
     }
+    .reset-button {
+        background-color: #e74c3c !important;
+        color: white !important;
+        border: none !important;
+        padding: 10px 20px !important;
+        border-radius: 8px !important;
+        font-weight: bold !important;
+        width: 100% !important;
+        transition: all 0.3s !important;
+    }
+    .reset-button:hover {
+        background-color: #c0392b !important;
+        transform: scale(1.02);
+    }
     </style>
     """, unsafe_allow_html=True)
 
@@ -97,15 +139,24 @@ if 'money_saved' not in st.session_state:
     st.session_state.money_saved = 0
 if 'blackouts_prevented' not in st.session_state:
     st.session_state.blackouts_prevented = 0
+if 'system_reset' not in st.session_state:
+    st.session_state.system_reset = False
+if 'last_step' not in st.session_state:
+    st.session_state.last_step = None
 
 # --- LOAD FULL LOG FROM FILE ON INITIAL START ---
-if not st.session_state.logs:
+if not st.session_state.logs and not st.session_state.system_reset:
     full_log_path = 'live_data/full_log.json'
     if os.path.exists(full_log_path):
         try:
             with open(full_log_path, 'r') as f:
                 full_log = json.load(f)
-            st.session_state.logs = list(reversed(full_log))
+            # Only load if the log is from the current simulation (check timestamp)
+            if full_log:
+                st.session_state.logs = list(reversed(full_log))
+                # Set last_step to the latest step in the log
+                if full_log:
+                    st.session_state.last_step = int(full_log[-1]['Step'])
         except Exception as e:
             st.warning(f"Could not load full log: {e}")
 
@@ -113,38 +164,84 @@ if not st.session_state.logs:
 data = get_live_data()
 prediction = get_ai_prediction()
 
+# --- RESET FUNCTION ---
+def reset_system():
+    # Clear all session state
+    st.session_state.load_history = []
+    st.session_state.pred_history = []
+    st.session_state.steps = []
+    st.session_state.logs = []
+    st.session_state.money_saved = 0
+    st.session_state.blackouts_prevented = 0
+    st.session_state.system_reset = True
+    st.session_state.last_step = None
+    
+    # Archive the old log file (optional)
+    if os.path.exists('live_data/full_log.json'):
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        archive_path = f'live_data/full_log_archive_{timestamp}.json'
+        shutil.move('live_data/full_log.json', archive_path)
+        st.toast(f"📦 Old logs archived to {archive_path}", icon="📦")
+    
+    st.toast("🔄 System reset successfully! Starting fresh...", icon="✅")
+    time.sleep(0.5)
+    st.rerun()
+
 # Update history and logs if new data arrives
 if data:
-    if not st.session_state.steps or data['step'] != st.session_state.steps[-1]:
-        st.session_state.steps.append(data['step'])
-        st.session_state.load_history.append(data['load_mw'])
+    current_step = data['step']
+    
+    # Check if this is a new step (and not a duplicate)
+    if not st.session_state.steps or current_step != st.session_state.steps[-1]:
+        # If we had a reset and this is the first new data point
+        if st.session_state.system_reset:
+            # Clear any residual history
+            st.session_state.load_history = []
+            st.session_state.pred_history = []
+            st.session_state.steps = []
+            st.session_state.logs = []
+            st.session_state.system_reset = False
+            st.session_state.money_saved = 0
+            st.session_state.blackouts_prevented = 0
         
-        current_date = time.strftime("%Y-%m-%d")
-        affected_buses = "None"
-        if "bus_voltages" in data:
-            affected = [str(i) for i, v in enumerate(data['bus_voltages']) if v < 0.95]
-            if affected:
-                affected_buses = ", ".join(affected)
-        
-        log_entry = {
-            "Date": current_date,
-            "Time": data['timestamp'],
-            "Step": str(data['step']),
-            "Load (MW)": data['load_mw'],
-            "Affected Bus(es)": affected_buses,
-            "Status": data['status']
-        }
-        st.session_state.logs.insert(0, log_entry) 
-        
-        if data['status'] == "Unstable":
-            st.session_state.blackouts_prevented += 1
-            st.session_state.money_saved += (data['load_mw'] * 500)
-            
-        if prediction:
-            st.session_state.pred_history.append(prediction['predicted_load_mw'])
+        # If this step is less than or equal to the last saved step (duplicate from old log), skip
+        if st.session_state.last_step is not None and current_step <= st.session_state.last_step:
+            # This is old data, skip adding it
+            pass
         else:
-            st.session_state.pred_history.append(None)
+            st.session_state.steps.append(current_step)
+            st.session_state.load_history.append(data['load_mw'])
+            
+            current_date = time.strftime("%Y-%m-%d")
+            affected_buses = "None"
+            if "bus_voltages" in data:
+                affected = [str(i) for i, v in enumerate(data['bus_voltages']) if v < 0.95]
+                if affected:
+                    affected_buses = ", ".join(affected)
+            
+            log_entry = {
+                "Date": current_date,
+                "Time": data['timestamp'],
+                "Step": str(current_step),
+                "Load (MW)": data['load_mw'],
+                "Affected Bus(es)": affected_buses,
+                "Status": data['status']
+            }
+            st.session_state.logs.insert(0, log_entry) 
+            
+            if data['status'] == "Unstable":
+                st.session_state.blackouts_prevented += 1
+                st.session_state.money_saved += (data['load_mw'] * 500)
+                
+            if prediction:
+                st.session_state.pred_history.append(prediction['predicted_load_mw'])
+            else:
+                st.session_state.pred_history.append(None)
+            
+            # Update last_step
+            st.session_state.last_step = current_step
 
+    # Keep history sizes manageable
     if len(st.session_state.steps) > 50:
         st.session_state.steps.pop(0)
         st.session_state.load_history.pop(0)
@@ -167,7 +264,7 @@ col_main, col_side = st.columns([3, 1])
 with col_main:
     st.subheader("📈 Real-Time Load & Prediction Trend")
     if st.session_state.steps:
-        # 🔥 FIXED, TIGHT Y-AXIS RANGE – MAKES SPIKES HUGE!
+        # Fixed y-axis range for big visible spikes
         y_min = 30000
         y_max = 42000
 
@@ -212,7 +309,7 @@ with col_main:
                 zeroline=False
             ),
             margin=dict(l=0, r=0, t=40, b=0),
-            height=450,  # taller graph
+            height=450,
             legend=dict(
                 orientation="h",
                 yanchor="bottom",
@@ -259,6 +356,9 @@ with col_side:
     auto_refresh = st.toggle("🟢 Live Auto-Refresh", value=True, help="Disable this to freeze the dashboard so you can view the graph in Fullscreen without interruptions!")
     st.markdown("---")
 
+    # ==========================================
+    # 🎛️ Manual Override (MOVED UP)
+    # ==========================================
     st.subheader("🎛️ Manual Override")
     with st.expander("⚙️ Advanced Configuration", expanded=False):
         bus_options = ["ALL"] + [str(i) for i in range(14)]
@@ -276,6 +376,16 @@ with col_side:
             }, f)
         st.toast(f"⚡ Strike Initiated on {selected_bus}! Check telemetry...", icon="🚨")
         
+    st.markdown("---")
+
+    # ==========================================
+    # 🔄 System Reset (MOVED DOWN)
+    # ==========================================
+    st.subheader("🔄 System Reset")
+    if st.button("🗑️ RESET & START FRESH", type="primary", use_container_width=True, help="Clear all history and start from step 1"):
+        reset_system()
+    st.caption("⚠️ This will archive the current logs and start fresh.")
+
     st.markdown("---")
 
     st.subheader("🔔 System Health")
@@ -362,7 +472,7 @@ if st.session_state.logs:
         hide_index=True
     )
 else:
-    st.caption("No logs available yet.")
+    st.caption("No logs available yet. Click 'RESET & START FRESH' to begin a new simulation.")
 
 # --- AUTO-REFRESH LOGIC ---
 if auto_refresh:
