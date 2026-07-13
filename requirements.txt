@@ -7,3 +7,8 @@ stable-baselines3
 gymnasium
 streamlit
 notebook
+joblib
+scikit-learn
+flask
+flask-cors
+plotly
