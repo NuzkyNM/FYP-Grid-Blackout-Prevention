@@ -1,14 +1,27 @@
+# Core scientific computing and data processing
 numpy
 pandas
 matplotlib
+scikit-learn
+joblib
+
+# Power-system simulation
 pandapower
+
+# Machine learning and reinforcement learning
 tensorflow
 stable-baselines3
 gymnasium
+
+# Dashboard and visualisation
 streamlit
-notebook
-joblib
-scikit-learn
+plotly
+matplotlib
+seaborn
+
+# Backend API
 flask
 flask-cors
-plotly
+
+# Notebooks and experimentation
+notebook
