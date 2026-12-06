@@ -403,7 +403,7 @@ Before making the repository public:
 
 ## License
 
-Copyright (c) 2026 [Your Full Legal Name]
+Copyright (c) 2026 Nazar Mohamed Nuzky
 
 This project is licensed under the **MIT License**. You may use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the software, subject to the conditions of the MIT License.
 
